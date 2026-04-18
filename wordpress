@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+import os
+import sys
+import subprocess
+import shutil
+import argparse
+from pathlib import Path
+
+BANNER = """
+##:::'##::::'###::::'####:'########:'########:'##::: ##:
+ ##::'##::::'## ##:::. ##::..... ##:: ##.....:: ###:: ##:
+ ##:'##::::'##:. ##::: ##:::::: ##::: ##::::::: ####: ##:
+ #####::::'##:::. ##:: ##::::: ##:::: ######::: ## ## ##:
+ ##. ##::: #########:: ##:::: ##::::: ##...:::: ##. ####:
+ ##:. ##:: ##.... ##:: ##::: ##:::::: ##::::::: ##:. ###:
+ ##::. ##: ##:::: ##:'####: ########: ########: ##::. ##:
+..::::..::..:::::..::....::........::........::..::::..::
+"""
+
+# ==================== CONFIGURACIÓN ====================
+# Cambiá estos valores según tu configuración
+DB_USER = "kaizen"          # Usuario de MySQL
+DB_PASSWORD = "Lavidaesbella.22"  # Contraseña de MySQL
+PROYECTOS_DIR = Path.home() / "Proyectos"  # Directorio donde se crean los proyectos
+UPLOAD_SIZE = "4G"  # Tamaño máximo de upload (512M, 1G, 4G, etc.)
+MEMORY_LIMIT = "1024M"  # Límite de memoria PHP
+MAX_EXECUTION_TIME = "600"  # Tiempo máximo de ejecución
+# ====================================================
+
+WORDPRESS_TEMPLATE = PROYECTOS_DIR / "www" / "wordpress"
+
+def run_command(cmd, sudo=False):
+    if sudo:
+        cmd = f"sudo -n {cmd}"
+    result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"Error: {result.stderr}")
+        return False
+    return True
+
+def check_root():
+    return os.geteuid() == 0
+
+def install_dependencies():
+    print("Verificando dependencias...")
+    try:
+        subprocess.run(["mysql", "--version"], check=True, capture_output=True)
+    except FileNotFoundError:
+        print("MySQL no está instalado. Instálalo con: sudo apt install mysql-server")
+        return False
+    try:
+        subprocess.run(["apache2", "-v"], check=True, capture_output=True)
+    except FileNotFoundError:
+        print("Apache2 no está instalado. Instálalo con: sudo apt install apache2")
+        return False
+    return True
+
+def get_input(prompt, default=None):
+    if default:
+        value = input(f"{prompt} [{default}]: ").strip()
+        return value if value else default
+    return input(f"{prompt}: ").strip()
+
+def get_yes_no(prompt, default="s"):
+    default_str = "S/n" if default.lower() == "s" else "s/N"
+    value = input(f"{prompt} [{default_str}]: ").strip().lower()
+    return value if value in ["s", "n", "si", "no"] else default.lower()
+
+def create_database(db_name, db_user, db_password):
+    print(f"Creando base de datos {db_name}...")
+    commands = [
+        f'sudo mysql -e "CREATE DATABASE IF NOT EXISTS {db_name};"',
+        f'sudo mysql -e "CREATE USER IF NOT EXISTS \'{db_user}\'@\'localhost\' IDENTIFIED BY \'{db_password}\';"',
+        f'sudo mysql -e "GRANT ALL PRIVILEGES ON {db_name}.* TO \'{db_user}\'@\'localhost\';"',
+        'sudo mysql -e "FLUSH PRIVILEGES;"'
+    ]
+    for cmd in commands:
+        if not run_command(cmd):
+            return False
+    return True
+
+def download_wordpress():
+    print("Descargando WordPress...")
+    
+    wordpress_dir = PROYECTOS_DIR / "www" / "wordpress"
+    
+    if not wordpress_dir.exists() or not (wordpress_dir / "index.php").exists():
+        try:
+            run_command(f"wget -q https://wordpress.org/latest.tar.gz -O /tmp/wordpress-latest.tar.gz")
+            run_command(f"tar -xzf /tmp/wordpress-latest.tar.gz -C {PROYECTOS_DIR / 'www'}")
+            if (PROYECTOS_DIR / "www" / "wordpress").exists():
+                run_command(f"rm -rf {wordpress_dir}")
+            run_command(f"mv {PROYECTOS_DIR / 'www' / 'wordpress'} {wordpress_dir}")
+            run_command("rm -f /tmp/wordpress-latest.tar.gz")
+            run_command(f"chown -R www-data:www-data {wordpress_dir}", sudo=True)
+            run_command(f"chmod -R 775 {wordpress_dir}", sudo=True)
+            print("WordPress descargado")
+            return True
+        except Exception as e:
+            print(f"Error descargando: {e}")
+            return False
+    return True
+
+def copy_wordpress_files(project_name, destination):
+    print(f"Copiando archivos de WordPress a {destination}...")
+    dest_path = PROYECTOS_DIR / project_name
+    
+    if not download_wordpress():
+        return False
+    
+    if dest_path.exists():
+        backup = dest_path.with_suffix(f".bak")
+        shutil.move(str(dest_path), str(backup))
+        print(f"Respaldo existente movido a {backup}")
+    
+    shutil.copytree(str(WORDPRESS_TEMPLATE), str(dest_path))
+    return True
+
+def create_wp_config(project_name, db_name, db_user, db_password):
+    print(f"Creando wp-config.php...")
+    wp_config_path = PROYECTOS_DIR / project_name / "wp-config.php"
+    
+    wp_config = f"""<?php
+define( 'DB_NAME', '{db_name}' );
+define( 'DB_USER', '{db_user}' );
+define( 'DB_PASSWORD', '{db_password}' );
+define( 'DB_HOST', 'localhost' );
+define( 'DB_CHARSET', 'utf8mb4' );
+define( 'DB_COLLATE', '' );
+
+$table_prefix = 'wp_';
+
+define( 'WP_DEBUG', false );
+
+@ini_set( 'upload_max_filesize', '""" + UPLOAD_SIZE + """' );
+@ini_set( 'post_max_size', '""" + UPLOAD_SIZE + """' );
+@ini_set( 'memory_limit', '""" + MEMORY_LIMIT + """' );
+@ini_set( 'max_execution_time', '""" + MAX_EXECUTION_TIME + """' );
+@ini_set( 'max_input_time', '""" + MAX_EXECUTION_TIME + """' );
+
+if ( ! defined( 'ABSPATH' ) ) {{
+    define( 'ABSPATH', __DIR__ . '/' );
+}}
+
+require_once ABSPATH . 'wp-settings.php';
+"""
+    
+    with open(wp_config_path, "w") as f:
+        f.write(wp_config)
+    
+    run_command(f"chown www-data:www-data {wp_config_path}", sudo=True)
+    run_command(f"chmod 640 {wp_config_path}", sudo=True)
+    return True
+
+def set_permissions(project_name):
+    print("Configurando permisos...")
+    project_path = PROYECTOS_DIR / project_name
+    if not run_command(f"chown -R www-data:www-data {project_path}", sudo=True):
+        return False
+    if not run_command(f"chmod -R 775 {project_path}", sudo=True):
+        return False
+    return True
+
+def create_vhost(project_name, domain, document_root):
+    print(f"Creando vhost para {domain}...")
+    
+    vhost_config = f"""<VirtualHost *:80>
+    ServerName {domain}
+    ServerAlias {domain}
+    DocumentRoot {document_root}
+
+    <Directory {document_root}>
+        AllowOverride All
+        Require all granted
+    </Directory>
+
+    ErrorLog ${{APACHE_LOG_DIR}}/{project_name}_error.log
+    CustomLog ${{APACHE_LOG_DIR}}/{project_name}_access.log combined
+</VirtualHost>
+"""
+    
+    vhost_file = f"/etc/apache2/sites-available/{project_name}.conf"
+    with open(f"/tmp/{project_name}.conf", "w") as f:
+        f.write(vhost_config)
+    
+    if not run_command(f"cp /tmp/{project_name}.conf {vhost_file}", sudo=True):
+        return False
+    if not run_command(f"a2ensite {project_name}", sudo=True):
+        return False
+    return True
+
+def add_hosts_entry(domain):
+    print(f"Agregando {domain} a /etc/hosts...")
+    
+    entry = f"127.0.0.1 {domain}"
+    
+    try:
+        with open("/etc/hosts", "r") as f:
+            content = f.read()
+            if domain in content:
+                print(f"{domain} ya existe en /etc/hosts")
+                return True
+    except PermissionError:
+        pass
+    
+    return run_command(f"bash -c 'echo {entry} >> /etc/hosts'", sudo=True)
+
+def restart_apache():
+    print("Reiniciando Apache...")
+    return run_command("service apache2 restart", sudo=True)
+
+def create_single_site():
+    print("\n" + "="*50)
+    print("Crear nuevo sitio WordPress")
+    print("="*50)
+    
+    project_name = get_input("Nombre del proyecto (carpeta)", "wordpress1")
+    domain = get_input("Dominio local", f"{project_name}.local")
+    
+    db_password = DB_PASSWORD
+    db_name = f"{project_name}_db"
+    db_user = DB_USER
+    
+    print("\n--- Resumen ---")
+    print(f"Proyecto: {project_name}")
+    print(f"Dominio: {domain}")
+    print(f"Base de datos: {db_name}")
+    print(f"Usuario: {db_user}")
+    print(f"Contraseña: {db_password}")
+    
+    if get_yes_no("Continuar?", "s") != "s":
+        print(" Cancelado")
+        return
+    
+    if not install_dependencies():
+        return
+    
+    if not copy_wordpress_files(project_name, None):
+        return
+    
+    if not create_wp_config(project_name, db_name, db_user, db_password):
+        return
+    
+    if not set_permissions(project_name):
+        return
+    
+    if not create_database(db_name, db_user, db_password):
+        return
+    
+    document_root = str(PROYECTOS_DIR / project_name)
+    
+    if not create_vhost(project_name, domain, document_root):
+        return
+    
+    if not add_hosts_entry(domain):
+        return
+    
+    if not restart_apache():
+        return
+    
+    print("\n" + "="*50)
+    print("Sitio creado exitosamente!")
+    print("="*50)
+    print(f"Accede a: http://{domain}")
+
+def create_multiple_sites():
+    print("\n" + "="*50)
+    print("Crear múltiples sitios WordPress")
+    print("="*50)
+    
+    num_sites = get_input("Cuántos sitios crear?", "2")
+    try:
+        num_sites = int(num_sites)
+    except ValueError:
+        print("Número inválido")
+        return
+    
+    sites = []
+    for i in range(1, num_sites + 1):
+        print(f"\n--- Sitio {i} ---")
+        project_name = get_input(f"Nombre del proyecto", f"wordpress{i}")
+        domain = get_input(f"Dominio local", f"{project_name}.local")
+        db_password = DB_PASSWORD
+        db_name = f"{project_name}_db"
+        db_user = DB_USER
+        
+        sites.append({
+            "project": project_name,
+            "domain": domain,
+            "db_name": db_name,
+            "db_user": db_user,
+            "db_password": db_password
+        })
+    
+    print("\n--- Resumen ---")
+    for site in sites:
+        print(f"  - {site['project']}: http://{site['domain']}")
+    
+    if get_yes_no("Continuar?", "s") != "s":
+        print(" Cancelado")
+        return
+    
+    if not install_dependencies():
+        return
+    
+    for site in sites:
+        print(f"\n=== Creando {site['project']} ===")
+        
+        if not copy_wordpress_files(site["project"], None):
+            continue
+        
+        if not create_wp_config(site["project"], site["db_name"], site["db_user"], site["db_password"]):
+            continue
+        
+        if not set_permissions(site["project"]):
+            continue
+        
+        if not create_database(site["db_name"], site["db_user"], site["db_password"]):
+            continue
+        
+        document_root = str(PROYECTOS_DIR / site["project"])
+        
+        if not create_vhost(site["project"], site["domain"], document_root):
+            continue
+        
+        if not add_hosts_entry(site["domain"]):
+            continue
+    
+    if not restart_apache():
+        return
+    
+    print("\n" + "="*50)
+    print("Todos los sitios creados exitosamente!")
+    print("="*50)
+    for site in sites:
+        print(f"  - http://{site['domain']}")
+
+def list_sites():
+    print("\n" + "="*50)
+    print("Sitios WordPress disponibles")
+    print("="*50)
+    
+    if not PROYECTOS_DIR.exists():
+        print("No existe el directorio Proyectos")
+        return
+    
+    for item in PROYECTOS_DIR.iterdir():
+        if item.is_dir() and "wordpress" in item.name:
+            print(f"  - {item.name}")
+
+def remove_site():
+    print("\n" + "="*50)
+    print("Eliminar sitio WordPress")
+    print("="*50)
+    
+    project_name = get_input("Nombre del proyecto a eliminar")
+    project_path = PROYECTOS_DIR / project_name
+    
+    if not project_path.exists():
+        print(f"El proyecto {project_name} no existe")
+        return
+    
+    print(f"Seguridad: Escribe '{project_name}' para confirmar")
+    confirm = get_input("Confirmar eliminación")
+    
+    if confirm != project_name:
+        print("Cancelado")
+        return
+    
+    if get_yes_no("Eliminar base de datos?", "s") == "s":
+        db_name = get_input("Nombre de base de datos", f"{project_name}_db")
+        db_user = db_name.replace("_db", "_user")
+        run_command(f'mysql -u root -e "DROP DATABASE IF EXISTS {db_name};"')
+        run_command(f"mysql -u root -e \"DROP USER IF EXISTS '{db_user}'@'localhost' ;\"")
+    
+    if get_yes_no("Eliminar vhost de Apache?", "s") == "s":
+        if check_root():
+            run_command(f"a2dissite {project_name}", sudo=True)
+            run_command(f"rm /etc/apache2/sites-available/{project_name}.conf", sudo=True)
+            restart_apache()
+    
+    shutil.rmtree(project_path)
+    print(f"Proyecto {project_name} eliminado")
+
+def increase_upload_limit(project_name):
+    print(f"Aumentando límite de upload para {project_name}...")
+    wp_config_path = PROYECTOS_DIR / project_name / "wp-config.php"
+    
+    if not wp_config_path.exists():
+        print(f"wp-config.php no encontrado")
+        return False
+    
+    settings = f"""
+@ini_set( 'upload_max_filesize', '{UPLOAD_SIZE}' );
+@ini_set( 'post_max_size', '{UPLOAD_SIZE}' );
+@ini_set( 'memory_limit', '{MEMORY_LIMIT}' );
+@ini_set( 'max_execution_time', '{MAX_EXECUTION_TIME}' );
+@ini_set( 'max_input_time', '{MAX_EXECUTION_TIME}' );
+"""
+    
+    content = wp_config_path.read_text()
+    
+    if "upload_max_filesize" in content:
+        print("Ya configurado")
+        return True
+    
+    content = content.replace(
+        "define( 'WP_DEBUG', false );",
+        "define( 'WP_DEBUG', false );\n" + settings
+    )
+    
+    wp_config_path.write_text(content)
+    print("Límite aumentado a 512M")
+    return True
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="CLI para crear y gestionar sitios WordPress locales",
+        prog="wordpress"
+    )
+    
+    subparsers = parser.add_subparsers(dest="command", help="Comandos disponibles")
+    
+    subparsers.add_parser("new", help="Crear nuevo sitio WordPress")
+    subparsers.add_parser("multi", help="Crear múltiples sitios WordPress")
+    subparsers.add_parser("list", help="Listar sitios WordPress disponibles")
+    subparsers.add_parser("delete", help="Eliminar sitio WordPress")
+    subparsers.add_parser("upload", help="Aumentar límite de upload a 512M")
+    
+    args = parser.parse_args()
+    
+    if args.command == "new":
+        create_single_site()
+    elif args.command == "multi":
+        create_multiple_sites()
+    elif args.command == "list":
+        list_sites()
+    elif args.command == "delete":
+        remove_site()
+    elif args.command == "upload":
+        project_name = input("Proyecto: ").strip() or "wordpress1"
+        increase_upload_limit(project_name)
+    else:
+        print(BANNER)
+        print("\nBienvenido al CLI de WordPress")
+        print("\nComandos disponibles:")
+        print("  wordpress new    - Crear nuevo sitio WordPress")
+        print("  wordpress multi  - Crear múltiples sitios")
+        print("  wordpress list   - Listar sitios disponibles")
+        print("  wordpress delete - Eliminar sitio")
+        print("\nEjemplo:")
+        print("  wordpress new")
+
+if __name__ == "__main__":
+    main()
